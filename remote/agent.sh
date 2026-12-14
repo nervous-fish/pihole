@@ -49,17 +49,53 @@ cmd_check() {
 }
 
 cmd_list() {
-  local name dir attached created st since root d
+  local name dir attached created st since root d s
   while IFS='|' read -r name attached created dir; do
     [ -n "$name" ] || continue
     st=starting; since=$created
     if [ -f "$STATE_DIR/$name" ]; then read -r st since <"$STATE_DIR/$name" || true; fi
     printf 'run\t%s\t%s\t%s\t%s\t%s\n' "$name" "$st" "${since:-$created}" "$attached" "$dir"
   done < <(T list-sessions -F '#{session_name}|#{session_attached}|#{session_created}|#{@pr_dir}' 2>/dev/null || true)
+  local -A seen=()
+  emit() { [ -n "${seen[$1]:-}" ] && return; seen[$1]=1; printf 'new\t%s\n' "$1"; }
   for root in "$@"; do
     root="${root/#\~/$HOME}"
-    for d in "$root"/*/; do [ -d "$d" ] && printf 'new\t%s\n' "${d%/}"; done
+    root="${root%/}"
+    [ -d "$root" ] || continue
+    if [ -e "$root/.git" ]; then emit "$root"; continue; fi
+    # subfolders are projects; a non-repo subfolder that groups repos (client/project) is expanded
+    for d in "$root"/*/; do
+      d="${d%/}"; [ -d "$d" ] || continue
+      if [ ! -e "$d/.git" ] && compgen -G "$d/*/.git" >/dev/null; then
+        for s in "$d"/*/; do [ -e "$s/.git" ] && emit "${s%/}"; done
+      else
+        emit "$d"
+      fi
+    done
   done
+}
+
+# find git repos (and the folders containing them) under $HOME and Windows user profiles
+cmd_scan() {
+  local -a bases=("$HOME")
+  local u
+  if [ -d /mnt/c/Users ]; then
+    for u in /mnt/c/Users/*/; do
+      case "$(basename "$u")" in Public|Default|"Default User"|"All Users"|desktop.ini) continue ;; esac
+      [ -r "$u" ] && bases+=("${u%/}")
+    done
+  fi
+  {
+  for u in "${bases[@]}"; do
+    # skip hidden dirs (except .git itself), build output, deps, Windows junk
+    timeout 20 find "$u" -maxdepth 5 \( -name '.*' ! -name .git -o -name node_modules -o -name venv -o -name obj \
+      -o -name bin -o -name AppData -o -name 'OneDrive*' -o -name snap -o -name packages -o -name target \
+      -o -name dist -o -name build -o -name Music -o -name Pictures -o -name Videos -o -name Downloads \
+      -o -name 'Application Data' -o -name 'Local Settings' -o -name 'NTUSER*' \) -prune \
+      -o -name .git -print 2>/dev/null | sed 's#/\.git$##' &
+  done
+  wait
+  } | sort -u
 }
 
 cmd_new() {
@@ -109,6 +145,7 @@ cmd_attach() {
 
 case "${1:-}" in
   check) cmd_check ;;
+  scan) cmd_scan ;;
   list) shift; cmd_list "$@" ;;
   new) shift; cmd_new "$@" ;;
   attach) shift; cmd_attach "$@" ;;

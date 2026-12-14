@@ -2,11 +2,21 @@
 
 Drive pi agents that run on another machine (e.g. WSL on a work laptop) from the pi on your desktop.
 
-- `/remote` → pick a running agent or a project → a terminal window opens attached to it
-- `/remote add` → add a target · `/remote ls` → status of all agents
-- Agents live in an invisible tmux on the target: closing the window never kills them
+- `/remote` → pick a running agent or a project (type to filter) → a terminal window opens attached to it
+- `/remote add` → pick an ssh host from `~/.ssh/config`, then pick project folders from a scan of the target
+- `/remote edit [target]` → change project folders, host, name, or phone notifications · `/remote rm [target]`
+- `/remote ls` → status of all agents
+- Agents live in an invisible tmux on the target, so closing the window never kills them
 - Footer shows remote agent states; desktop notification when an agent finishes or needs input
 - "New agent in a fresh git worktree" for parallel agents on the same repo
+
+### Picking project folders
+
+`/remote add` and `/remote edit` scan the target for git repos (`$HOME` and, on WSL, `C:\Users\*`) and show them in a filterable list:
+
+- type to fuzzy-filter (`efob`, `cda/`), **space**/**tab** to tick, **enter** to save
+- folder rows (`C:~/source/repos/fob/  8 repos`) add every repo inside; repo rows add one project
+- type a path (`~/code/new`) + enter to add something the scan didn't find
 
 ## Install (desktop)
 

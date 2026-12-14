@@ -14,6 +14,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type FolderItem, folderPicker } from "./folder-picker.ts";
 
 type Target = { name: string; host: string; roots: string[]; ntfy?: string };
 type Config = {
@@ -238,29 +239,159 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// ---------- commands ----------
-	async function addTarget(ctx: ExtensionContext): Promise<Target | undefined> {
-		const name = (await ctx.ui.input("Target name", "laptop"))?.trim();
-		if (!name) return;
-		const host = (await ctx.ui.input("SSH host (alias from ~/.ssh/config or user@ip[:port] → use alias for ports)", "laptop-wsl"))?.trim();
-		if (!host) return;
-		const roots = (await ctx.ui.input("Project folders on the target (comma separated)", "~/code"))
-			?.split(",")
-			.map((s) => s.trim())
-			.filter(Boolean);
-		if (!roots?.length) return;
-		const t: Target = { name, host, roots };
+	/** ssh hosts from ~/.ssh/config (no wildcards) */
+	function sshHosts(): string[] {
+		try {
+			const txt = readFileSync(join(homedir(), ".ssh", "config"), "utf8");
+			return [...txt.matchAll(/^\s*Host\s+(.+)$/gim)]
+				.flatMap((m) => m[1].split(/\s+/))
+				.filter((h) => h && !/[*?!]/.test(h));
+		} catch {
+			return [];
+		}
+	}
+
+	/** Scan the target for git repos and offer them + their parent folders in a fuzzy multi-select. */
+	async function pickFolders(ctx: ExtensionContext, t: Target): Promise<string[] | undefined> {
+		ctx.ui.notify(`Scanning ${t.host} for projects…`, "info");
+		const r = await ssh(t.host, `${AGENT} scan`, undefined, 60000);
+		const repos = r.code === 0 ? r.out.split("\n").filter(Boolean) : [];
+		const home = repos.find((p) => p.startsWith("/home/"))?.match(/^\/home\/[^/]+/)?.[0];
+		const winHome = repos.find((p) => p.startsWith("/mnt/c/Users/"))?.match(/^\/mnt\/c\/Users\/[^/]+/)?.[0];
+		const pretty = (p: string) =>
+			home && (p === home || p.startsWith(`${home}/`))
+				? `~${p.slice(home.length)}`
+				: winHome && (p === winHome || p.startsWith(`${winHome}/`))
+					? `C:~${p.slice(winHome.length)}`
+					: p;
+
+		// a folder is offered as a "group" when it has >=2 repos directly or one level down
+		// (selecting it lists every repo inside as a project)
+		const groups = new Map<string, number>();
+		for (const repo of repos) {
+			const parts = repo.split("/");
+			for (const up of [1, 2]) {
+				if (parts.length - up < 3) continue;
+				const d = parts.slice(0, parts.length - up).join("/");
+				if (d === home || d === winHome) continue;
+				// a parent whose only content is another group (e.g. source/ → source/repos/) is noise
+				groups.set(d, (groups.get(d) ?? 0) + 1);
+			}
+		}
+		const items: FolderItem[] = [];
+		const direct = (d: string) => repos.filter((r) => r.startsWith(`${d}/`) && !r.slice(d.length + 1).includes("/")).length;
+		for (const [d, n] of [...groups].sort((a, b) => a[0].localeCompare(b[0]))) {
+			if (n < 2) continue;
+			// skip pass-through parents with no repos of their own and a single child group
+			const childGroups = [...groups.keys()].filter((g) => g.startsWith(`${d}/`) && !g.slice(d.length + 1).includes("/"));
+			if (!direct(d) && childGroups.length === 1 && groups.get(childGroups[0]) === n) continue;
+			items.push({ path: d, label: `${pretty(d)}/`, hint: `${n} repos` });
+		}
+		for (const repo of repos) items.push({ path: repo, label: pretty(repo) });
+		if (!items.length && r.code !== 0) ctx.ui.notify(`Scan failed: ${r.err}`, "warning");
+
+		return ctx.ui.custom<string[] | undefined>(
+			folderPicker({ title: `Project folders on ${t.name}`, items, preselected: t.roots }),
+			{ blocked: { kind: "question", message: "Pick project folders" } },
+		);
+	}
+
+	async function addTarget(ctx: ExtensionContext, existing?: Target): Promise<Target | undefined> {
+		let host = existing?.host;
+		if (!host) {
+			const known = sshHosts();
+			const OTHER = "other… (type user@host)";
+			const pick = known.length ? await ctx.ui.select("SSH host", [...known, OTHER]) : OTHER;
+			if (!pick) return;
+			host = pick === OTHER ? (await ctx.ui.input("SSH host", "user@host"))?.trim() : pick;
+			if (!host) return;
+		}
+		const name =
+			existing?.name ??
+			((await ctx.ui.input("Name for this target", host.replace(/[-_]?wsl$/i, "") || host))?.trim() || host);
+
+		const t: Target = { ...(existing ?? {}), name, host, roots: existing?.roots ?? [] };
 		ctx.ui.notify(`Connecting to ${host}…`, "info");
 		try {
+			installed.delete(host);
 			await ensureInstalled(t);
 		} catch (e) {
 			const keep = await ctx.ui.confirm("Could not set up target", `${String((e as Error).message ?? e)}\n\nSave it anyway?`);
 			if (!keep) return;
+			saveTarget(t);
+			return t;
 		}
-		const cfg = loadConfig();
-		cfg.targets = [...cfg.targets.filter((x) => x.name !== name), t];
-		saveConfig(cfg);
-		ctx.ui.notify(`Saved target ${name} → ${CONFIG_PATH}`, "info");
+		const roots = await pickFolders(ctx, t);
+		if (!roots) return;
+		t.roots = roots;
+		saveTarget(t);
+		ctx.ui.notify(`Saved ${name}: ${roots.length} folder(s)`, "info");
 		return t;
+	}
+
+	function saveTarget(t: Target) {
+		const cfg = loadConfig();
+		const i = cfg.targets.findIndex((x) => x.name === t.name);
+		if (i >= 0) cfg.targets[i] = t;
+		else cfg.targets.push(t);
+		saveConfig(cfg);
+	}
+
+	async function chooseExisting(ctx: ExtensionContext, title: string, arg: string): Promise<Target | undefined> {
+		const cfg = loadConfig();
+		if (arg) return cfg.targets.find((t) => t.name === arg) ?? void ctx.ui.notify(`No target ${arg}`, "error");
+		if (cfg.targets.length <= 1) return cfg.targets[0] ?? void ctx.ui.notify("No targets yet. Run /remote add", "warning");
+		const c = await ctx.ui.select(title, cfg.targets.map((t) => t.name));
+		return cfg.targets.find((t) => t.name === c);
+	}
+
+	async function editTarget(ctx: ExtensionContext, arg: string) {
+		const t = await chooseExisting(ctx, "Edit target", arg);
+		if (!t) return;
+		const what = await ctx.ui.select(`${t.name} (${t.host})`, [
+			"Project folders",
+			"SSH host",
+			"Rename",
+			`Phone notifications (ntfy)${t.ntfy ? `: ${t.ntfy}` : ""}`,
+		]);
+		if (!what) return;
+		if (what === "Project folders") {
+			try {
+				await ensureInstalled(t);
+			} catch (e) {
+				return void ctx.ui.notify(`${t.name}: ${(e as Error).message}`, "error");
+			}
+			const roots = await pickFolders(ctx, t);
+			if (!roots) return;
+			t.roots = roots;
+		} else if (what === "SSH host") {
+			const h = (await ctx.ui.input("SSH host", t.host))?.trim();
+			if (!h) return;
+			t.host = h;
+		} else if (what === "Rename") {
+			const n = (await ctx.ui.input("New name", t.name))?.trim();
+			if (!n || n === t.name) return;
+			const cfg = loadConfig();
+			cfg.targets = cfg.targets.map((x) => (x.name === t.name ? { ...t, name: n } : x));
+			saveConfig(cfg);
+			return void ctx.ui.notify(`Renamed to ${n}`, "info");
+		} else {
+			const u = (await ctx.ui.input("ntfy URL (empty to disable)", t.ntfy ?? "https://ntfy.sh/<long-random-topic>"))?.trim();
+			if (u === undefined) return;
+			t.ntfy = u || undefined;
+		}
+		saveTarget(t);
+		ctx.ui.notify(`Updated ${t.name}`, "info");
+	}
+
+	async function removeTarget(ctx: ExtensionContext, arg: string) {
+		const t = await chooseExisting(ctx, "Remove target", arg);
+		if (!t) return;
+		if (!(await ctx.ui.confirm(`Remove ${t.name}?`, "Running agents on it keep running; you can re-add it later."))) return;
+		const cfg = loadConfig();
+		cfg.targets = cfg.targets.filter((x) => x.name !== t.name);
+		saveConfig(cfg);
+		ctx.ui.notify(`Removed ${t.name}`, "info");
 	}
 
 	async function pickTarget(ctx: ExtensionContext): Promise<Target | undefined> {
@@ -292,8 +423,19 @@ export default function (pi: ExtensionAPI) {
 			options.push(label);
 			map.set(label, { kind: "run", a });
 		}
+		// show projects relative to the configured folder they came from
+		const roots = t.roots.map((r) => r.replace(/\/+$/, ""));
+		const rel = (dir: string) => {
+			for (const r of roots) {
+				// "~/code" matches "/home/<user>/code"
+				const re = r.startsWith("~/") ? new RegExp(`^/home/[^/]+/${r.slice(2).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/`) : undefined;
+				const m = re ? dir.match(re) : dir.startsWith(`${r}/`) ? [`${r}/`] : null;
+				if (m) return dir.slice(m[0].length);
+			}
+			return shortHome(dir).replace(/^\/mnt\/c\/Users\/[^/]+/, "C:~");
+		};
 		for (const dir of l.projects) {
-			const label = `+ ${shortHome(dir)}`;
+			const label = `+ ${rel(dir)}`;
 			options.push(label);
 			map.set(label, { kind: "new", dir });
 		}
@@ -301,7 +443,7 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(`No projects found in ${t.roots.join(", ")} on ${t.name}`, "warning");
 			return;
 		}
-		const choice = await ctx.ui.select(`${t.name}: running agents / start new`, options);
+		const choice = await ctx.ui.select(`${t.name}: running agents / start new (type to filter)`, options);
 		if (!choice) return;
 		const item = map.get(choice)!;
 
@@ -344,12 +486,21 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.registerCommand("remote", {
-		description: "Open/start pi agents on remote machines (subcommands: add, ls)",
-		getArgumentCompletions: (prefix) =>
-			["add", "ls"].filter((s) => s.startsWith(prefix)).map((s) => ({ value: s, label: s })),
+		description: "Open/start pi agents on remote machines (add, edit, rm, ls)",
+		getArgumentCompletions: (prefix) => {
+			const [sub, ...rest] = prefix.split(" ");
+			if (rest.length && (sub === "edit" || sub === "rm"))
+				return loadConfig()
+					.targets.filter((t) => t.name.startsWith(rest.join(" ")))
+					.map((t) => ({ value: `${sub} ${t.name}`, label: t.name }));
+			return ["add", "edit", "rm", "ls"].filter((s) => s.startsWith(prefix)).map((s) => ({ value: s, label: s }));
+		},
 		handler: async (args, ctx) => {
-			const sub = args.trim();
+			const [sub = "", ...rest] = args.trim().split(/\s+/);
+			const arg = rest.join(" ");
 			if (sub === "add") return void (await addTarget(ctx));
+			if (sub === "edit") return void (await editTarget(ctx, arg));
+			if (sub === "rm") return void (await removeTarget(ctx, arg));
 			if (sub === "ls") {
 				const lines: string[] = [];
 				for (const t of loadConfig().targets) {
