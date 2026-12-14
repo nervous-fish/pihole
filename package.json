@@ -1,0 +1,16 @@
+{
+  "name": "pihole",
+  "version": "0.1.0",
+  "repository": { "type": "git", "url": "git+https://github.com/nervous-fish/pihole.git" },
+  "description": "Drive pi agents running on other machines (WSL laptop, servers) from your desktop pi: picker, windows, notifications",
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["pi-package", "pi", "remote", "ssh", "tmux", "agents"],
+  "files": ["index.ts", "remote", "README.md", "LICENSE"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}
