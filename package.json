@@ -1,6 +1,6 @@
 {
   "name": "pihole",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "repository": { "type": "git", "url": "git+https://github.com/nervous-fish/pihole.git" },
   "description": "Drive pi agents running on other machines (WSL laptop, servers) from your desktop pi: picker, windows, notifications",
   "type": "module",

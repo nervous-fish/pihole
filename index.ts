@@ -84,7 +84,19 @@ function ssh(host: string, cmd: string, input?: Buffer, timeoutMs = 20000): Prom
 const installed = new Set<string>();
 async function ensureInstalled(t: Target) {
 	if (installed.has(t.host)) return;
-	const tar = spawnSync("tar", ["-C", REMOTE_SRC, "-cf", "-", "agent.sh", "status.ts"]);
+	// bundle the local terminal's terminfo so tmux on the target accepts TERM (e.g. xterm-ghostty)
+	const stage = join(RUN_DIR, "bundle");
+	mkdirSync(stage, { recursive: true });
+	const files = ["agent.sh", "status.ts"];
+	for (const f of files) writeFileSync(join(stage, f), readFileSync(join(REMOTE_SRC, f)));
+	const ti = process.env.TERM ? spawnSync("infocmp", ["-x", process.env.TERM], { encoding: "utf8" }) : undefined;
+	const ghostty = spawnSync("infocmp", ["-x", "xterm-ghostty"], { encoding: "utf8" });
+	const src = [ti?.status === 0 ? ti.stdout : "", ghostty.status === 0 && process.env.TERM !== "xterm-ghostty" ? ghostty.stdout : ""].join("\n");
+	if (src.trim()) {
+		writeFileSync(join(stage, "terminfo.src"), src);
+		files.push("terminfo.src");
+	}
+	const tar = spawnSync("tar", ["-C", stage, "-cf", "-", ...files]);
 	if (tar.status !== 0) throw new Error(`tar failed: ${tar.stderr}`);
 	const r = await ssh(
 		t.host,

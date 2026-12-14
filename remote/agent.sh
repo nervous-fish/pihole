@@ -44,17 +44,18 @@ cmd_check() {
   command -v tmux >/dev/null || die "tmux not installed on target (sudo apt install tmux)"
   bash -lic 'command -v pi' >/dev/null 2>&1 || die "pi not installed on target (curl -fsSL https://pi.dev/install.sh | sh)"
   [ -f "$TMUX_CONF" ] || write_tmux_conf
+  [ -f "$HERE/terminfo.src" ] && tic -x -o "$HOME/.terminfo" "$HERE/terminfo.src" >/dev/null 2>&1 || true
   echo ok
 }
 
 cmd_list() {
   local name dir attached created st since root d
-  while IFS=$'\x1f' read -r name dir attached created; do
+  while IFS='|' read -r name attached created dir; do
     [ -n "$name" ] || continue
     st=starting; since=$created
     if [ -f "$STATE_DIR/$name" ]; then read -r st since <"$STATE_DIR/$name" || true; fi
     printf 'run\t%s\t%s\t%s\t%s\t%s\n' "$name" "$st" "${since:-$created}" "$attached" "$dir"
-  done < <(T list-sessions -F $'#{session_name}\x1f#{@pr_dir}\x1f#{session_attached}\x1f#{session_created}' 2>/dev/null || true)
+  done < <(T list-sessions -F '#{session_name}|#{session_attached}|#{session_created}|#{@pr_dir}' 2>/dev/null || true)
   for root in "$@"; do
     root="${root/#\~/$HOME}"
     for d in "$root"/*/; do [ -d "$d" ] && printf 'new\t%s\n' "${d%/}"; done
@@ -97,7 +98,12 @@ cmd_new() {
 
 cmd_attach() {
   local name=${1:?name}
-  T has-session -t "=$name" 2>/dev/null || { echo "agent '$name' is gone"; sleep 2; exit 1; }
+  # the desktop terminal's terminfo (e.g. xterm-ghostty) may be unknown here; tmux refuses to run then
+  if [ -n "${TERM:-}" ] && ! infocmp "$TERM" >/dev/null 2>&1; then
+    if [ -f "$HERE/terminfo.src" ] && tic -x -o "$HOME/.terminfo" "$HERE/terminfo.src" >/dev/null 2>&1 && infocmp "$TERM" >/dev/null 2>&1; then :
+    else export TERM=xterm-256color; fi
+  fi
+  T has-session -t "=$name" 2>/dev/null || { echo "agent '$name' is gone"; sleep 3; exit 1; }
   exec tmux -L pi-remote -f "$TMUX_CONF" attach-session -t "=$name"
 }
 
