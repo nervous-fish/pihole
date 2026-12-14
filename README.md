@@ -20,14 +20,27 @@ Config: `~/.pi/agent/pi-remote.json`. Optional keys: `terminal` (default `["ghos
 
 ## Target requirements
 
-Reachable over ssh with key auth, plus `tmux` and `pi` installed. For a Windows laptop with WSL, there are two one-time scripts in `remote/`:
+Reachable over ssh with key auth, plus `tmux` and `pi` installed.
 
-1. Admin PowerShell: `laptop-setup.ps1` (mirrored networking, firewall rule for port 2222, keeps WSL running)
-2. In WSL: `bash wsl-setup.sh "$(cat ~/.ssh/id_ed25519.pub)"` with the *desktop's* public key (sshd on 2222, tmux, pi)
+### Windows laptop with WSL (no admin, no firewall changes)
+
+If Windows OpenSSH server already works (`ssh laptop`), tunnel through it into WSL:
+
+1. In WSL: `sudo apt install openssh-server tmux`, then make sshd listen on localhost only:
+   ```
+   # /etc/ssh/sshd_config.d/pihole.conf
+   Port 2222
+   ListenAddress 127.0.0.1
+   PasswordAuthentication no
+   ```
+   `sudo systemctl enable --now ssh` (needs `systemd=true` in `/etc/wsl.conf`). Add your desktop key to WSL `~/.ssh/authorized_keys`.
+2. Install pi natively in WSL (`curl -fsSL https://pi.dev/install.sh | sh`). The Windows pi under `/mnt/c` won't run there.
 3. Desktop `~/.ssh/config`:
    ```
    Host laptop-wsl
-     Hostname <laptop LAN ip>
-     Port 2222
      User <wsl user>
+     ProxyCommand ssh laptop wsl -d Ubuntu -e nc 127.0.0.1 2222
    ```
+   This also starts WSL if it is stopped.
+
+`remote/laptop-setup.ps1` + `remote/wsl-setup.sh` are an alternative that exposes WSL sshd directly on the LAN (mirrored networking + firewall rule, needs admin).
